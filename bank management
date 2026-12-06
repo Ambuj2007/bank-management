@@ -1,0 +1,316 @@
+#define NOMINMAX
+#include <windows.h>
+#include <dpapi.h>
+#include <bcrypt.h>
+#include <conio.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#pragma comment(lib, "Crypt32.lib")
+#pragma comment(lib, "Bcrypt.lib")
+
+namespace {
+constexpr wchar_t kDataFile[] = L"bank_data.bin";
+constexpr ULONG kSaltBytes = 16;
+constexpr ULONG kHashBytes = 32;
+constexpr ULONG kPbkdf2Iterations = 200000;
+
+std::string toHex(const std::vector<unsigned char>& bytes) {
+    std::ostringstream out;
+    out << std::hex << std::setfill('0');
+    for (unsigned char b : bytes) out << std::setw(2) << static_cast<unsigned>(b);
+    return out.str();
+}
+
+std::vector<unsigned char> fromHex(const std::string& value) {
+    if (value.size() % 2 != 0) throw std::runtime_error("Invalid encrypted data format.");
+    std::vector<unsigned char> bytes;
+    for (std::size_t i = 0; i < value.size(); i += 2) {
+        unsigned int b = 0;
+        std::istringstream in(value.substr(i, 2));
+        in >> std::hex >> b;
+        if (!in || b > 255) throw std::runtime_error("Invalid encrypted data format.");
+        bytes.push_back(static_cast<unsigned char>(b));
+    }
+    return bytes;
+}
+
+std::vector<unsigned char> randomBytes(ULONG count) {
+    std::vector<unsigned char> result(count);
+    if (BCryptGenRandom(nullptr, result.data(), count, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
+        throw std::runtime_error("Could not access the system random number generator.");
+    return result;
+}
+
+std::vector<unsigned char> derivePinHash(const std::string& pin, const std::vector<unsigned char>& salt) {
+    std::vector<unsigned char> hash(kHashBytes);
+    NTSTATUS status = BCryptDeriveKeyPBKDF2(
+        BCRYPT_SHA256_ALG_HANDLE,
+        reinterpret_cast<PUCHAR>(const_cast<char*>(pin.data())), static_cast<ULONG>(pin.size()),
+        const_cast<PUCHAR>(salt.data()), static_cast<ULONG>(salt.size()),
+        kPbkdf2Iterations, hash.data(), static_cast<ULONG>(hash.size()), 0);
+    if (status != 0) throw std::runtime_error("Could not securely process the PIN.");
+    return hash;
+}
+
+std::string readPin(const std::string& prompt) {
+    std::cout << prompt;
+    std::string pin;
+    for (;;) {
+        int ch = _getch();
+        if (ch == '\r' || ch == '\n') break;
+        if (ch == 8) {
+            if (!pin.empty()) { pin.pop_back(); std::cout << "\b \b"; }
+        } else if (ch >= '0' && ch <= '9' && pin.size() < 12) {
+            pin.push_back(static_cast<char>(ch));
+            std::cout << '*';
+        }
+    }
+    std::cout << '\n';
+    return pin;
+}
+
+std::string readLine(const std::string& prompt) {
+    std::cout << prompt;
+    std::string value;
+    std::getline(std::cin, value);
+    return value;
+}
+
+long long readAmountCents(const std::string& prompt) {
+    for (;;) {
+        std::string input = readLine(prompt);
+        std::istringstream in(input);
+        long long dollars;
+        int cents = 0;
+        if ((in >> dollars) && dollars >= 0) {
+            if (in.peek() == '.') {
+                in.get();
+                std::string fraction;
+                if (in >> fraction && fraction.size() <= 2 &&
+                    std::all_of(fraction.begin(), fraction.end(), [](unsigned char c) { return std::isdigit(c); })) {
+                    cents = fraction.empty() ? 0 : (fraction[0] - '0') * 10 +
+                        (fraction.size() == 2 ? fraction[1] - '0' : 0);
+                } else { std::cout << "Enter an amount with up to two decimal places.\n"; continue; }
+            }
+            in >> std::ws;
+            if (in.eof() && dollars <= (std::numeric_limits<long long>::max() - cents) / 100)
+                return dollars * 100 + cents;
+        }
+        std::cout << "Enter a valid amount, such as 25.00.\n";
+    }
+}
+
+std::string money(long long cents) {
+    std::ostringstream out;
+    out << '$' << cents / 100 << '.' << std::setw(2) << std::setfill('0') << cents % 100;
+    return out.str();
+}
+
+struct Account {
+    std::string number;
+    std::string name;
+    std::vector<unsigned char> pinSalt;
+    std::vector<unsigned char> pinHash;
+    long long balanceCents = 0;
+
+    bool verifyPin(const std::string& pin) const {
+        auto candidate = derivePinHash(pin, pinSalt);
+        if (candidate.size() != pinHash.size()) return false;
+        unsigned char difference = 0;
+        for (std::size_t i = 0; i < candidate.size(); ++i) difference |= candidate[i] ^ pinHash[i];
+        return difference == 0;
+    }
+};
+
+class SecureStorage {
+public:
+    explicit SecureStorage(std::filesystem::path path) : path_(std::move(path)) {}
+
+    std::vector<Account> load() const {
+        if (!std::filesystem::exists(path_)) return {};
+        std::ifstream file(path_, std::ios::binary);
+        if (!file) throw std::runtime_error("Cannot open bank_data.bin.");
+        std::vector<unsigned char> encrypted((std::istreambuf_iterator<char>(file)), {});
+        if (encrypted.empty()) throw std::runtime_error("The data file is empty or damaged.");
+        DATA_BLOB input{static_cast<DWORD>(encrypted.size()), encrypted.data()};
+        DATA_BLOB output{};
+        if (!CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &output))
+            throw std::runtime_error("Could not decrypt bank_data.bin for this Windows user.");
+        std::string plain(reinterpret_cast<char*>(output.pbData), output.cbData);
+        LocalFree(output.pbData);
+        return deserialize(plain);
+    }
+
+    void save(const std::vector<Account>& accounts) const {
+        const std::string plain = serialize(accounts);
+        DATA_BLOB input{static_cast<DWORD>(plain.size()), reinterpret_cast<BYTE*>(const_cast<char*>(plain.data()))};
+        DATA_BLOB output{};
+        if (!CryptProtectData(&input, L"Bank Management records", nullptr, nullptr, nullptr,
+                              CRYPTPROTECT_UI_FORBIDDEN, &output))
+            throw std::runtime_error("Could not encrypt bank records.");
+        std::filesystem::path temp = path_;
+        temp += L".tmp";
+        {
+            std::ofstream file(temp, std::ios::binary | std::ios::trunc);
+            if (!file) { LocalFree(output.pbData); throw std::runtime_error("Cannot create temporary data file."); }
+            file.write(reinterpret_cast<const char*>(output.pbData), output.cbData);
+            file.flush();
+            if (!file) { LocalFree(output.pbData); throw std::runtime_error("Could not write bank records."); }
+        }
+        LocalFree(output.pbData);
+        if (!MoveFileExW(temp.c_str(), path_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileW(temp.c_str());
+            throw std::runtime_error("Could not replace bank_data.bin.");
+        }
+    }
+
+private:
+    std::filesystem::path path_;
+
+    static std::string serialize(const std::vector<Account>& accounts) {
+        std::ostringstream out;
+        out << "BANK1\n" << accounts.size() << '\n';
+        for (const auto& a : accounts)
+            out << std::quoted(a.number) << ' ' << std::quoted(a.name) << ' '
+                << toHex(a.pinSalt) << ' ' << toHex(a.pinHash) << ' ' << a.balanceCents << '\n';
+        return out.str();
+    }
+
+    static std::vector<Account> deserialize(const std::string& text) {
+        std::istringstream in(text);
+        std::string signature;
+        std::size_t count = 0;
+        if (!(in >> signature >> count) || signature != "BANK1" || count > 100000)
+            throw std::runtime_error("Bank data format is invalid.");
+        std::vector<Account> accounts;
+        for (std::size_t i = 0; i < count; ++i) {
+            Account a;
+            std::string salt, hash;
+            if (!(in >> std::quoted(a.number) >> std::quoted(a.name) >> salt >> hash >> a.balanceCents) ||
+                a.balanceCents < 0)
+                throw std::runtime_error("Bank data is incomplete or invalid.");
+            a.pinSalt = fromHex(salt);
+            a.pinHash = fromHex(hash);
+            if (a.pinSalt.size() != kSaltBytes || a.pinHash.size() != kHashBytes)
+                throw std::runtime_error("Bank PIN data is invalid.");
+            accounts.push_back(std::move(a));
+        }
+        return accounts;
+    }
+};
+
+class Bank {
+public:
+    explicit Bank(SecureStorage storage) : storage_(std::move(storage)), accounts_(storage_.load()) {}
+
+    void createAccount() {
+        std::string name;
+        do { name = readLine("Customer name: "); }
+        while (name.empty());
+
+        std::string pin;
+        do {
+            pin = readPin("Create a 4-12 digit PIN: ");
+            if (pin.size() < 4) std::cout << "PIN must contain at least 4 digits.\n";
+        } while (pin.size() < 4);
+        std::string confirm = readPin("Confirm PIN: ");
+        if (pin != confirm) { std::cout << "PINs did not match; account not created.\n"; return; }
+
+        Account a;
+        a.number = nextAccountNumber();
+        a.name = name;
+        a.pinSalt = randomBytes(kSaltBytes);
+        a.pinHash = derivePinHash(pin, a.pinSalt);
+        accounts_.push_back(std::move(a));
+        persist();
+        std::cout << "Account created. Account number: " << accounts_.back().number << "\n";
+    }
+
+    void signIn() {
+        std::string number = readLine("Account number: ");
+        Account* account = find(number);
+        if (!account) { std::cout << "Account number or PIN is incorrect.\n"; return; }
+        std::string pin = readPin("PIN: ");
+        if (!account->verifyPin(pin)) { std::cout << "Account number or PIN is incorrect.\n"; return; }
+        accountMenu(*account);
+    }
+
+private:
+    SecureStorage storage_;
+    std::vector<Account> accounts_;
+
+    Account* find(const std::string& number) {
+        auto it = std::find_if(accounts_.begin(), accounts_.end(),
+            [&](const Account& a) { return a.number == number; });
+        return it == accounts_.end() ? nullptr : &*it;
+    }
+
+    std::string nextAccountNumber() const {
+        unsigned long long largest = 1000000000ULL;
+        for (const auto& a : accounts_) {
+            try { largest = std::max(largest, std::stoull(a.number)); } catch (...) {}
+        }
+        return std::to_string(largest + 1);
+    }
+
+    void persist() { storage_.save(accounts_); }
+
+    void accountMenu(Account& account) {
+        for (;;) {
+            std::cout << "\nWelcome, " << account.name << " (" << account.number << ")\n"
+                      << "1. Check balance\n2. Deposit\n3. Withdraw\n4. Sign out\n";
+            std::string choice = readLine("Choose: ");
+            if (choice == "1") {
+                std::cout << "Available balance: " << money(account.balanceCents) << '\n';
+            } else if (choice == "2") {
+                long long amount = readAmountCents("Deposit amount: $");
+                if (amount <= 0 || account.balanceCents > std::numeric_limits<long long>::max() - amount) {
+                    std::cout << "Amount is invalid or exceeds the supported balance.\n";
+                    continue;
+                }
+                account.balanceCents += amount;
+                persist();
+                std::cout << "Deposit complete. New balance: " << money(account.balanceCents) << '\n';
+            } else if (choice == "3") {
+                long long amount = readAmountCents("Withdrawal amount: $");
+                if (amount <= 0) { std::cout << "Amount must be greater than zero.\n"; continue; }
+                if (amount > account.balanceCents) { std::cout << "Insufficient funds.\n"; continue; }
+                account.balanceCents -= amount;
+                persist();
+                std::cout << "Withdrawal complete. New balance: " << money(account.balanceCents) << '\n';
+            } else if (choice == "4") return;
+            else std::cout << "Choose 1, 2, 3, or 4.\n";
+        }
+    }
+};
+} // namespace
+
+int main() {
+    try {
+        Bank bank(SecureStorage(std::filesystem::path(kDataFile)));
+        for (;;) {
+            std::cout << "\n=== Bank Management Application ===\n"
+                      << "1. Create account\n2. Sign in\n3. Exit\n";
+            std::string choice = readLine("Choose: ");
+            if (choice == "1") bank.createAccount();
+            else if (choice == "2") bank.signIn();
+            else if (choice == "3") { std::cout << "Goodbye.\n"; return 0; }
+            else std::cout << "Choose 1, 2, or 3.\n";
+        }
+    } catch (const std::exception& ex) {
+        std::cerr << "Application error: " << ex.what() << '\n';
+        return 1;
+    }
+}
